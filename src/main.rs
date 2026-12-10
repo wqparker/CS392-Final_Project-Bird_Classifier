@@ -19,7 +19,7 @@ const USE_LIVESTREAM: bool = true;
 const VIDEO_FILE: &str = "bird_feeder_clip.mp4";
 
 // YouTube livestream URL (used when USE_LIVESTREAM is true)
-const YOUTUBE_URL: &str = "https://www.youtube.com/watch?v=zqnLh5RtE9g";
+const YOUTUBE_URL: &str = "https://www.youtube.com/live/x10vL6_47Dw?si=vooZy5c-XaPoU4rs";
 
 // ============================================================================
 

@@ -79,6 +79,71 @@ opencv = "0.92"        # Video capture and display
 
 External requirement: `yt-dlp` (for YouTube livestream support)
 
+## Setup
+
+`cargo build` only downloads Rust crates. The `opencv` crate is a wrapper around the native OpenCV C++ library, so OpenCV and LLVM/libclang (used to generate the Rust bindings) must be installed on your system first. Livestream mode also needs `yt-dlp` and a JavaScript runtime (`deno`).
+
+The steps below were tested on **Ubuntu under WSL2 (Windows 11)**. Native Linux (Ubuntu/Debian) is the same.
+
+### 1. Clone the repo (with Git LFS)
+`model.onnx` and `bird_feeder_clip.mp4` are stored with Git LFS. Without it you get small pointer files instead of the real model and video.
+```bash
+sudo apt install -y git-lfs
+git lfs install
+git clone <repo-url>
+cd final_project
+```
+If you cloned before installing LFS, run `git lfs pull` inside the repo.
+
+### 2. Install Rust
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source ~/.cargo/env
+```
+Rust 1.85 or newer is required (the crate uses `edition = "2024"`).
+
+### 3. Install OpenCV and clang
+```bash
+sudo apt update
+sudo apt install -y build-essential pkg-config clang libclang-dev libopencv-dev
+```
+No environment variables are needed: the `opencv` crate finds the apt-installed OpenCV through `pkg-config`.
+
+### 4. Install yt-dlp and deno (livestream mode only)
+**Do not use `apt install yt-dlp`.** The apt version is too old, and YouTube rejects it. Install the latest release instead, along with deno, which yt-dlp needs to read YouTube's stream formats:
+```bash
+mkdir -p ~/.local/bin
+curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o ~/.local/bin/yt-dlp
+chmod +x ~/.local/bin/yt-dlp
+
+sudo apt install -y unzip
+curl -fsSL https://deno.land/install.sh | sh
+```
+Make sure `~/.local/bin` is on your PATH (add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` if needed), open a new terminal, and verify:
+```bash
+which yt-dlp    # should be ~/.local/bin/yt-dlp
+yt-dlp -g "https://www.youtube.com/watch?v=<live-video-id>"    # should print a googlevideo.com URL
+```
+YouTube changes often. If stream extraction stops working, update with `yt-dlp -U`.
+
+### 5. Build and run
+```bash
+cargo run --release
+```
+Use `--release`: model inference in a debug build is much slower. The first build takes several minutes. The OpenCV window opens on your desktop (on WSL2 this uses WSLg, which Windows 11 includes). Press `q` in the window (or close it) to quit.
+
+### Other platforms (untested)
+- **macOS:** `brew install opencv llvm yt-dlp deno`, then follow steps 1, 2 and 5. You may need `export DYLD_FALLBACK_LIBRARY_PATH="$(xcode-select --print-path)/Toolchains/XcodeDefault.xctoolchain/usr/lib/"` if libclang isn't found.
+- **Windows (native):** in an admin PowerShell, run `choco install llvm opencv -y`. Then set `LIBCLANG_PATH=C:\Program Files\LLVM\bin`, `OPENCV_INCLUDE_PATHS=C:\tools\opencv\build\include`, `OPENCV_LINK_PATHS=C:\tools\opencv\build\x64\vc16\lib`, and `OPENCV_LINK_LIBS=opencv_world4xxx` (match the `.lib` filename in that folder). Add `C:\tools\opencv\build\x64\vc16\bin` to PATH. See the [opencv-rust install guide](https://github.com/twistedfall/opencv-rust/blob/master/INSTALL.md) for details.
+
+### Troubleshooting
+| Error | Cause / fix |
+|---|---|
+| `couldn't find any valid shared libraries matching: ['libclang.so' ...]` | libclang isn't installed. Install `clang libclang-dev` (or set `LIBCLANG_PATH`). |
+| `Failed to connect to livestream: yt-dlp failed: ... Precondition check failed` | yt-dlp is outdated. Check `which yt-dlp`, remove the apt version (`sudo apt remove yt-dlp`), and install the latest release. |
+| `Requested format is not available` | No JavaScript runtime was found (install deno), or the stream is offline. Check with `yt-dlp -F <url>`. |
+| `Failed to load configuration files` / model load error | Run from the repo root, and make sure LFS files were pulled (`git lfs pull`). |
+
 ## Usage
 
 ### Video File Mode

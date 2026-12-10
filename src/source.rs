@@ -168,7 +168,9 @@ impl StreamSource {
         
         let output = Command::new("yt-dlp")
             .args([
-                "-f", "best[ext=mp4]/best",  // Prefer mp4, fall back to best
+                // Video-only is fine (OpenCV ignores audio); YouTube livestreams
+                // often no longer offer combined audio+video formats
+                "-f", "bv*[height<=1080][ext=mp4]/bv*[height<=1080]/best",
                 "-g",                         // Just print the URL, don't download
                 youtube_url,
             ])
