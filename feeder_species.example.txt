@@ -1,0 +1,31 @@
+# Example species filter for --species (common eastern North American feeder birds).
+# One name per line, spelled as in config.json (case-insensitive). Lines starting with # are ignored.
+# Edit this to match the birds that can actually show up on your camera.
+# Note: the model has no class for Blue Jay, Tufted Titmouse, White-breasted Nuthatch
+# or Hairy / Red-bellied Woodpecker, so those birds will be labelled as something else.
+NORTHERN CARDINAL
+AMERICAN GOLDFINCH
+BLACK-CAPPED CHICKADEE
+DARK EYED JUNCO
+DOWNY WOODPECKER
+RED HEADED WOODPECKER
+NORTHERN FLICKER
+HOUSE FINCH
+PURPLE FINCH
+HOUSE SPARROW
+CHIPPING SPARROW
+MOURNING DOVE
+ROCK DOVE
+AMERICAN ROBIN
+EASTERN BLUEBIRD
+GRAY CATBIRD
+NORTHERN MOCKINGBIRD
+COMMON GRACKLE
+COMMON STARLING
+BROWN HEADED COWBIRD
+RED WINGED BLACKBIRD
+ROSE BREASTED GROSBEAK
+EVENING GROSBEAK
+BALTIMORE ORIOLE
+INDIGO BUNTING
+RUBY THROATED HUMMINGBIRD

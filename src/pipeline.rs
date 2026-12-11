@@ -1,33 +1,36 @@
-use crate::classifier::{BirdClassifier, ModelConfig};
+use crate::classifier::BirdClassifier;
 use crate::source::FrameSource;
-use crate::video::{Display, Region, colors};
+use crate::video::{colors, Display, Region};
+use opencv::core::{Mat, Point};
+use opencv::prelude::*;
 use std::error::Error;
+use std::time::Instant;
+
+const NO_BIRD: &str = "No Bird Identified";
 
 // Configuration for the bird watching pipeline - glue workflow together
 pub struct PipelineConfig {
     // Minimum confidence to display a species name (0.0 - 1.0)
     pub confidence_threshold: f32,
-    // Run classification every N frames (per region, staggered)
+    // Every region gets classified once per this many frames (regions are staggered)
     pub classification_interval: u32,
     // Regions to monitor for birds
     pub regions: Vec<Region>,
-    // Thickness of the bounding box outline
+    // Draw FPS / classification timing in the top-left corner
+    pub show_stats: bool,
     pub box_thickness: i32,
-    // Font scale for the label text
     pub font_scale: f64,
-    // Thickness of the label text
     pub text_thickness: i32,
-    // Name of the display window
     pub window_name: String,
 }
 
-// standard default that was used in testing
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
             confidence_threshold: 0.90,
             classification_interval: 30,
-            regions: vec![Region::centered(560)],
+            regions: vec![Region::new(0, 0, 500)],
+            show_stats: true,
             box_thickness: 3,
             font_scale: 0.8,
             text_thickness: 2,
@@ -37,53 +40,33 @@ impl Default for PipelineConfig {
 }
 
 impl PipelineConfig {
-    pub fn with_confidence(mut self, threshold: f32) -> Self {
-        self.confidence_threshold = threshold;
-        self
-    }
-
-    pub fn with_interval(mut self, interval: u32) -> Self {
-        self.classification_interval = interval;
-        self
-    }
-
-    // Set a single centered region (convenience method), not used in final build
-    #[allow(dead_code)]
-    pub fn with_centered_region(mut self, size: i32) -> Self {
-        self.regions = vec![Region::centered(size)];
-        self
-    }
-
-    // Set a single region offset from center (convenience method)
-    // negative directions left and up, positive right and down
-    pub fn with_offset_region(mut self, offset_x: i32, offset_y: i32, size: i32) -> Self {
-        self.regions = vec![Region::new(offset_x, offset_y, size)];
-        self
-    }
-
-    // Set multiple regions at once
-    pub fn with_regions(mut self, regions: Vec<Region>) -> Self {
-        self.regions = regions;
-        self
-    }
-
     // useful terminal debug print
     pub fn print(&self) {
         println!("Pipeline configuration:");
         println!("  Confidence threshold: {:.0}%", self.confidence_threshold * 100.0);
         println!("  Classification interval: every {} frames", self.classification_interval);
         println!("  Number of regions: {}", self.regions.len());
-        for (i, region) in self.regions.iter().enumerate() {
-            println!(
-                "    Region {}: {}x{} at offset ({}, {})",
-                i, region.width, region.height, region.offset_x, region.offset_y
-            );
+        for (i, r) in self.regions.iter().enumerate() {
+            println!("    Region {}: {}x{} at offset ({}, {})", i, r.size, r.size, r.offset_x, r.offset_y);
         }
-        println!("  Window name: {}", self.window_name);
     }
 }
 
-// Tracks classification state for a single region
+// Decide which region (if any) to classify on a given frame (frames are 1-based).
+// The interval is split evenly between regions so their classifications are
+// staggered, e.g. interval=30 with 3 regions:
+//   region 0: frames 1, 31, 61, ...   region 1: 11, 41, ...   region 2: 21, 51, ...
+// If there are more regions than the interval, one region is classified per frame.
+pub fn region_for_frame(frame: u32, interval: u32, num_regions: usize) -> Option<usize> {
+    if num_regions == 0 || frame == 0 {
+        return None;
+    }
+    let step = (interval / num_regions as u32).max(1);
+    let n = frame - 1;
+    (n % step == 0).then(|| (n / step) as usize % num_regions)
+}
+
+// Latest classification result for a single region
 struct RegionState {
     label: String,
     color: (f64, f64, f64),
@@ -91,25 +74,26 @@ struct RegionState {
 
 impl Default for RegionState {
     fn default() -> Self {
-        Self {
-            label: String::from("No Bird Identified"),
-            color: colors::RED,
-        }
+        Self { label: NO_BIRD.to_string(), color: colors::RED }
     }
 }
 
-// Tracks the current classification state during video processing
-struct ClassificationState {
-    frame_count: u32,
-    region_states: Vec<RegionState>,
+// Rolling performance numbers shown in the overlay
+#[derive(Default)]
+struct Stats {
+    fps: f64,
+    last_classify_ms: f64,
+    last_frame_start: Option<Instant>,
 }
 
-impl ClassificationState {
-    fn new(num_regions: usize) -> Self {
-        Self {
-            frame_count: 0,
-            region_states: (0..num_regions).map(|_| RegionState::default()).collect(),
+impl Stats {
+    fn tick(&mut self, now: Instant) {
+        if let Some(prev) = self.last_frame_start {
+            let instant_fps = 1.0 / now.duration_since(prev).as_secs_f64().max(1e-6);
+            // exponential moving average so the number is readable
+            self.fps = if self.fps == 0.0 { instant_fps } else { 0.9 * self.fps + 0.1 * instant_fps };
         }
+        self.last_frame_start = Some(now);
     }
 }
 
@@ -118,62 +102,38 @@ pub struct BirdWatcherPipeline {
     source: Box<dyn FrameSource>,
     classifier: BirdClassifier,
     config: PipelineConfig,
-    state: ClassificationState,
+    region_states: Vec<RegionState>,
+    frame_count: u32,
+    stats: Stats,
 }
 
 impl BirdWatcherPipeline {
-    // Create a new pipeline with a frame source
-    pub fn new(
-        source: Box<dyn FrameSource>,
-        model_path: &str,
-        model_config: ModelConfig,
-        pipeline_config: PipelineConfig,
-    ) -> Result<Self, Box<dyn Error>> {
-        println!("Initializing Bird Watcher Pipeline...\n");
-
-        // Print model configuration
-        println!("Model configuration:");
-        println!("  Input size: {}x{}", model_config.input_size, model_config.input_size);
-        println!("  Classes: {} bird species", model_config.labels.len());
-        println!();
-
-        // Initialize classifier
-        let classifier = BirdClassifier::new(model_path, model_config)?;
-
-        // Initialize state with correct number of regions
-        let num_regions = pipeline_config.regions.len();
-        let state = ClassificationState::new(num_regions);
-
-        Ok(Self {
+    pub fn new(source: Box<dyn FrameSource>, classifier: BirdClassifier, config: PipelineConfig) -> Self {
+        let region_states = config.regions.iter().map(|_| RegionState::default()).collect();
+        Self {
             source,
             classifier,
-            config: pipeline_config,
-            state,
-        })
+            config,
+            region_states,
+            frame_count: 0,
+            stats: Stats::default(),
+        }
     }
 
     // Run the main video processing loop
     // Returns the total number of frames processed
     pub fn run(&mut self) -> Result<u32, Box<dyn Error>> {
-        // Create display window
         Display::create_window(&self.config.window_name)?;
-
-        // Print configuration
         self.config.print();
 
         let source_type = if self.source.is_live() { "livestream" } else { "video file" };
-        println!("\nProcessing {}... Press 'q' to quit\n", source_type);
+        println!("\nProcessing {source_type}... Press 'q' to quit\n");
 
-        // Main processing loop
         loop {
             match self.process_frame()? {
-                FrameResult::Continue => continue,
+                FrameResult::Continue => {}
                 FrameResult::EndOfStream => {
-                    if self.source.is_live() {
-                        println!("\nStream ended or connection lost");
-                    } else {
-                        println!("\nEnd of video");
-                    }
+                    println!("\n{}", if self.source.is_live() { "Stream ended or connection lost" } else { "End of video" });
                     break;
                 }
                 FrameResult::UserQuit => {
@@ -183,71 +143,32 @@ impl BirdWatcherPipeline {
             }
         }
 
-        // Cleanup
         let _ = Display::destroy_window(&self.config.window_name);
-
-        println!("\nProcessed {} frames total", self.state.frame_count);
-        Ok(self.state.frame_count)
+        println!("\nProcessed {} frames total", self.frame_count);
+        Ok(self.frame_count)
     }
 
-    // Determine which region (if any) should be classified on this frame
-    // Returns None if no region should be classified this frame
-    fn region_to_classify(&self) -> Option<usize> {
-        let num_regions = self.config.regions.len();
-        if num_regions == 0 {
-            return None;
-        }
-
-        let interval = self.config.classification_interval;
-        let frame = self.state.frame_count;
-
-        // Stagger: divide interval among regions
-        // ex: with interval=30 and 3 regions:
-        //   region 0: frames 1, 31, 61, ...
-        //   region 1: frames 11, 41, 71, ...
-        let stagger_offset = interval / num_regions as u32;
-
-        for i in 0..num_regions {
-            let region_start = (i as u32 * stagger_offset) + 1;
-            if frame >= region_start && (frame - region_start) % interval == 0 {
-                return Some(i);
-            }
-        }
-
-        None
-    }
-
-    // Process a single frame
     fn process_frame(&mut self) -> Result<FrameResult, Box<dyn Error>> {
-        // Read next frame from source
+        let frame_start = Instant::now();
+
         let mut frame = match self.source.next_frame()? {
             Some(f) => f,
             None => return Ok(FrameResult::EndOfStream),
         };
+        self.frame_count += 1;
+        self.stats.tick(frame_start);
 
-        self.state.frame_count += 1;
-
-        // Check if we should classify a region this frame
-        if let Some(region_idx) = self.region_to_classify() {
-            self.classify_region(&frame, region_idx)?;
+        let interval = self.config.classification_interval;
+        if let Some(i) = region_for_frame(self.frame_count, interval, self.config.regions.len()) {
+            self.classify_region(&frame, i)?;
         }
 
-        // Draw all region overlays
-        for (i, region) in self.config.regions.iter().enumerate() {
-            let state = &self.state.region_states[i];
-            Display::draw_labeled_box(
-                &mut frame,
-                region,
-                &state.label,
-                state.color,
-                self.config.box_thickness,
-                self.config.font_scale,
-                self.config.text_thickness,
-            )?;
-        }
+        self.draw_overlays(&mut frame)?;
 
-        // Display the frame
-        let delay = self.source.frame_delay_ms();
+        // Only wait for whatever is left of this frame's time slot, so the time spent
+        // reading/classifying doesn't make playback slower than real time
+        let elapsed_ms = frame_start.elapsed().as_millis() as i32;
+        let delay = self.source.frame_delay_ms() - elapsed_ms;
         if Display::show_frame(&self.config.window_name, &frame, delay)? {
             return Ok(FrameResult::UserQuit);
         }
@@ -255,66 +176,102 @@ impl BirdWatcherPipeline {
         Ok(FrameResult::Continue)
     }
 
+    fn draw_overlays(&self, frame: &mut Mat) -> Result<(), Box<dyn Error>> {
+        let (w, h) = (frame.cols(), frame.rows());
+        for (region, state) in self.config.regions.iter().zip(&self.region_states) {
+            if let Some(rect) = region.rect(w, h) {
+                Display::draw_labeled_box(
+                    frame,
+                    rect,
+                    &state.label,
+                    state.color,
+                    self.config.box_thickness,
+                    self.config.font_scale,
+                    self.config.text_thickness,
+                )?;
+            }
+        }
+
+        if self.config.show_stats {
+            let text = format!(
+                "{:.1} fps | classify {:.0} ms",
+                self.stats.fps, self.stats.last_classify_ms
+            );
+            Display::draw_text(frame, &text, Point::new(10, 30), colors::RED, 0.7, 2)?;
+        }
+        Ok(())
+    }
+
     // Run classification on a specific region
-    fn classify_region(
-        &mut self,
-        frame: &opencv::core::Mat,
-        region_idx: usize,
-    ) -> Result<(), Box<dyn Error>> {
-        let region = &self.config.regions[region_idx];
+    fn classify_region(&mut self, frame: &Mat, region_idx: usize) -> Result<(), Box<dyn Error>> {
+        let Some(rect) = self.config.regions[region_idx].rect(frame.cols(), frame.rows()) else {
+            return Ok(());
+        };
 
-        // Extract the region
-        let region_data = Display::extract_region(frame, region)?;
+        let started = Instant::now();
+        let result = Display::crop(frame, rect).and_then(|crop| self.classifier.classify(&crop));
+        self.stats.last_classify_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-        // Run classification
-        match self.classifier.classify_from_bgr(
-            &region_data.bytes,
-            region_data.width,
-            region_data.height,
-        ) {
-            Ok(result) => {
-                let state = &mut self.state.region_states[region_idx];
-
-                if result.confidence >= self.config.confidence_threshold {
-                    state.label = result.top_class.1.clone();
-                    state.color = colors::GREEN;
-                    println!(
-                        "[Frame {} Region {}] Identified: {} ({:.1}%)",
-                        self.state.frame_count,
-                        region_idx,
-                        state.label,
-                        result.confidence * 100.0
-                    );
-                } else {
-                    state.label = String::from("No Bird Identified");
-                    state.color = colors::RED;
-                    println!(
-                        "[Frame {} Region {}] Low confidence: {} ({:.1}%)",
-                        self.state.frame_count,
-                        region_idx,
-                        result.top_class.1,
-                        result.confidence * 100.0
-                    );
-                }
+        let frame_no = self.frame_count;
+        let state = &mut self.region_states[region_idx];
+        match result {
+            Ok(r) if r.confidence >= self.config.confidence_threshold => {
+                println!("[Frame {frame_no} Region {region_idx}] Identified: {} ({:.1}%)", r.species, r.confidence * 100.0);
+                state.label = r.species;
+                state.color = colors::GREEN;
+            }
+            Ok(r) => {
+                println!("[Frame {frame_no} Region {region_idx}] Low confidence: {} ({:.1}%)", r.species, r.confidence * 100.0);
+                state.label = NO_BIRD.to_string();
+                state.color = colors::RED;
             }
             Err(e) => {
-                println!(
-                    "[Frame {} Region {}] Classification error: {}",
-                    self.state.frame_count, region_idx, e
-                );
-                let state = &mut self.state.region_states[region_idx];
+                println!("[Frame {frame_no} Region {region_idx}] Classification error: {e}");
                 state.label = String::from("Classification Error");
                 state.color = colors::RED;
             }
         }
-
         Ok(())
     }
 }
 
-// Result of processing a single frame
 enum FrameResult {
     Continue,
     EndOfStream,
     UserQuit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::region_for_frame;
+
+    fn schedule(frames: u32, interval: u32, regions: usize) -> Vec<(u32, usize)> {
+        (1..=frames)
+            .filter_map(|f| region_for_frame(f, interval, regions).map(|r| (f, r)))
+            .collect()
+    }
+
+    #[test]
+    fn three_regions_are_staggered_evenly() {
+        assert_eq!(
+            schedule(61, 30, 3),
+            vec![(1, 0), (11, 1), (21, 2), (31, 0), (41, 1), (51, 2), (61, 0)]
+        );
+    }
+
+    #[test]
+    fn two_regions_interval_90() {
+        assert_eq!(schedule(136, 90, 2), vec![(1, 0), (46, 1), (91, 0), (136, 1)]);
+    }
+
+    #[test]
+    fn more_regions_than_interval_still_visits_all() {
+        // The original stagger formula only ever classified region 0 here
+        assert_eq!(schedule(4, 2, 4), vec![(1, 0), (2, 1), (3, 2), (4, 3)]);
+    }
+
+    #[test]
+    fn no_regions_means_nothing_to_do() {
+        assert_eq!(region_for_frame(1, 30, 0), None);
+    }
 }

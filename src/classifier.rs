@@ -1,372 +1,263 @@
-use tract_onnx::prelude::*;
-use ndarray::Array4;
-use serde_json::Value;
+use opencv::{
+    core::{Mat, Size},
+    imgproc,
+    prelude::*,
+};
+use serde::Deserialize;
 use std::collections::HashMap;
-use std::fs;
 use std::error::Error;
+use std::fs;
+use std::path::Path;
+use tract_onnx::prelude::*;
 
 // CONFIGURATION
 
-pub struct ModelConfig {
-    pub mean: Vec<f32>,
-    pub std: Vec<f32>,
-    pub input_size: u32,
-    pub labels: HashMap<String, String>,
+// Shape of preprocessor_config.json (only the fields we use)
+#[derive(Deserialize)]
+struct PreprocessorJson {
+    image_mean: [f32; 3],
+    image_std: [f32; 3],
+    size: SizeJson,
 }
 
-// config object to read in json file of hyperparamter values to feed to model
+#[derive(Deserialize)]
+struct SizeJson {
+    height: u32,
+    width: u32,
+}
+
+// Shape of config.json (only the fields we use)
+#[derive(Deserialize)]
+struct ModelJson {
+    id2label: HashMap<String, String>,
+}
+
+// Hyperparameter values read from the HuggingFace JSON files, fed to the model
+pub struct ModelConfig {
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+    pub input_size: i32,
+    // labels[i] is the species name for class index i
+    pub labels: Vec<String>,
+    // allowed[i] == false masks class i out before softmax (see with_species_filter)
+    pub allowed: Option<Vec<bool>>,
+}
+
 impl ModelConfig {
-    pub fn from_files(config_path: &str, prep_config_path: &str) -> Result<Self, Box<dyn Error>> {
-        // grab config values
-        let prep_config: Value = serde_json::from_str(
-            &fs::read_to_string(prep_config_path)?
-        )?;
-        
-        let mean: Vec<f32> = prep_config["image_mean"]
-            .as_array()
-            .ok_or("image_mean not found in config")?
-            .iter()
-            .map(|v| v.as_f64().unwrap() as f32)
-            .collect();
-        
-        let std: Vec<f32> = prep_config["image_std"]
-            .as_array()
-            .ok_or("image_std not found in config")?
-            .iter()
-            .map(|v| v.as_f64().unwrap() as f32)
-            .collect();
-        
-        let input_size = prep_config["size"]["height"].as_u64().unwrap() as u32;
-        
-        // Load class labels
-        let config: Value = serde_json::from_str(
-            &fs::read_to_string(config_path)?
-        )?;
-        
-        let labels: HashMap<String, String> = config["id2label"]
-            .as_object()
-            .ok_or("id2label not found in config.json")?
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
-            .collect();
-        
+    pub fn from_files(
+        config_path: impl AsRef<Path>,
+        prep_config_path: impl AsRef<Path>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let prep: PreprocessorJson = serde_json::from_str(&fs::read_to_string(prep_config_path)?)?;
+        if prep.size.height != prep.size.width {
+            return Err("only square model inputs are supported".into());
+        }
+
+        let model: ModelJson = serde_json::from_str(&fs::read_to_string(config_path)?)?;
+        let mut labels = vec![String::new(); model.id2label.len()];
+        for (idx, name) in model.id2label {
+            let idx: usize = idx.parse().map_err(|_| format!("bad class index in id2label: {idx}"))?;
+            let slot = labels
+                .get_mut(idx)
+                .ok_or_else(|| format!("class index {idx} out of range in id2label"))?;
+            *slot = name;
+        }
+
         Ok(Self {
-            mean,
-            std,
-            input_size,
+            mean: prep.image_mean,
+            std: prep.image_std,
+            input_size: prep.size.height as i32,
             labels,
+            allowed: None,
         })
+    }
+
+    // Restrict predictions to the species listed in a text file (one name per line,
+    // case-insensitive, blank lines and lines starting with # ignored).
+    // The model was trained on 525 species worldwide; most can't appear at a given
+    // feeder, so masking them out removes a whole class of misidentifications.
+    pub fn with_species_filter(mut self, path: impl AsRef<Path>) -> Result<Self, Box<dyn Error>> {
+        let text = fs::read_to_string(path)?;
+        let mut allowed = vec![false; self.labels.len()];
+        let mut unknown = Vec::new();
+
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            match self.labels.iter().position(|l| l.eq_ignore_ascii_case(line)) {
+                Some(i) => allowed[i] = true,
+                None => unknown.push(line.to_string()),
+            }
+        }
+
+        if !unknown.is_empty() {
+            return Err(format!(
+                "species not found in model labels (check spelling against config.json): {}",
+                unknown.join(", ")
+            )
+            .into());
+        }
+        if !allowed.iter().any(|&a| a) {
+            return Err("species filter file contains no species".into());
+        }
+
+        self.allowed = Some(allowed);
+        Ok(self)
     }
 }
 
 // BIRD CLASSIFIER
-// combine config with onnx file that contains model architexture
+// combine config with onnx file that contains model architecture
 pub struct BirdClassifier {
-    model: SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>,
+    model: Arc<TypedRunnableModel>,
     config: ModelConfig,
 }
 
 impl BirdClassifier {
-    pub fn new(model_path: &str, config: ModelConfig) -> TractResult<Self> {
-        println!("Loading ONNX model from {}...", model_path);
+    pub fn new(model_path: impl AsRef<Path>, config: ModelConfig) -> TractResult<Self> {
+        println!("Loading ONNX model from {}...", model_path.as_ref().display());
         let model = tract_onnx::onnx()
             .model_for_path(model_path)?
             .into_optimized()?
             .into_runnable()?;
         println!("Model loaded successfully!\n");
-        
+
         Ok(Self { model, config })
     }
-    
-    // Preprocess image from file path (original method for early testing)
-    #[allow(dead_code)]
-    fn preprocess_image(&self, image_path: &str) -> TractResult<Array4<f32>> {
-        println!("Loading and preprocessing image: {}", image_path);
-        
-        let img = image::open(image_path)
-            .expect("Failed to open image");
-        
-        let img = img.resize_exact(
-            self.config.input_size,
-            self.config.input_size,
-            image::imageops::FilterType::Lanczos3
-        );
-        let img = img.to_rgb8();
-        
-        println!("Image resized to {}x{}", self.config.input_size, self.config.input_size);
-        
-        let mut input_array = Array4::<f32>::zeros((
-            1,
-            3,
-            self.config.input_size as usize,
-            self.config.input_size as usize
-        ));
-        
-        for y in 0..self.config.input_size {
-            for x in 0..self.config.input_size {
-                let pixel = img.get_pixel(x, y);
-                
-                for c in 0..3 {
-                    let normalized = pixel[c] as f32 / 255.0;
-                    let standardized = (normalized - self.config.mean[c]) / self.config.std[c];
-                    input_array[[0, c, y as usize, x as usize]] = standardized;
-                }
-            }
-        }
-        
-        println!("Preprocessing complete\n");
-        Ok(input_array)
-    }
-    
-    // Preprocess image from raw BGR bytes (from OpenCV Mat)
-    // This avoids disk I/O by working directly with memory to dynamically 
-    // and quickly pass frames from video to model
-    fn preprocess_from_bgr_bytes(
-        &self,
-        bgr_data: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Result<Array4<f32>, Box<dyn Error>> {
-        // Create an RGB image buffer from BGR data
-        // OpenCV uses BGR, but the image crate expects RGB
-        let mut rgb_data = Vec::with_capacity(bgr_data.len());
-        for chunk in bgr_data.chunks(3) {
-            if chunk.len() == 3 {
-                rgb_data.push(chunk[2]); // R
-                rgb_data.push(chunk[1]); // G
-                rgb_data.push(chunk[0]); // B
-            }
-        }
-        
-        // Create image from raw RGB data
-        let img: image::RgbImage = image::ImageBuffer::from_raw(width, height, rgb_data)
-            .ok_or("Failed to create image from bytes")?;
-        
-        // Convert to DynamicImage for resizing
-        let img = image::DynamicImage::ImageRgb8(img);
-        
-        // Resize to model input size
-        let img = img.resize_exact(
-            self.config.input_size,
-            self.config.input_size,
-            image::imageops::FilterType::Lanczos3
-        );
-        let img = img.to_rgb8();
-        
-        // Create normalized array
-        let mut input_array = Array4::<f32>::zeros((
-            1,
-            3,
-            self.config.input_size as usize,
-            self.config.input_size as usize
-        ));
-        
-        for y in 0..self.config.input_size {
-            for x in 0..self.config.input_size {
-                let pixel = img.get_pixel(x, y);
-                
-                for c in 0..3 {
-                    let normalized = pixel[c] as f32 / 255.0;
-                    let standardized = (normalized - self.config.mean[c]) / self.config.std[c];
-                    input_array[[0, c, y as usize, x as usize]] = standardized;
-                }
-            }
-        }
-        
-        Ok(input_array)
-    }
-    
-    // method that runs the model on a processed image/frame
-    fn run_inference(&self, input: Array4<f32>) -> TractResult<Vec<f32>> {
-        let tensor: Tensor = input.into_dyn().into();
-        let result = self.model.run(tvec!(tensor.into()))?;
-        
-        let output = result[0].to_array_view::<f32>()?;
-        let output_sum: f32 = output.iter().sum();
-        
-        // Check if we need to apply softmax (we should as base model output is not softmaxed)
-        let probabilities: Vec<f32> = if (output_sum - 1.0).abs() > 0.1 {
-            let logits: Vec<f32> = output.iter().cloned().collect();
-            softmax(&logits)
-        } else {
-            output.iter().cloned().collect()
-        };
-        
-        Ok(probabilities)
-    }
-    
-    // Classify from file path (original method)
-    #[allow(dead_code)]
-    pub fn classify(&self, image_path: &str) -> TractResult<ClassificationResult> {
-        let input = self.preprocess_image(image_path)?;
-        let probabilities = self.run_inference(input)?;
-        
-        Ok(ClassificationResult::new(probabilities, &self.config.labels))
-    }
-    
-    // Classify directly from BGR bytes (in-memory, no disk I/O)
-    // This is the preferred method for video frame classification
-    pub fn classify_from_bgr(
-        &self,
-        bgr_data: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Result<ClassificationResult, Box<dyn Error>> {
-        let input = self.preprocess_from_bgr_bytes(bgr_data, width, height)?;
-        let probabilities = self.run_inference(input)?;
-        
-        Ok(ClassificationResult::new(probabilities, &self.config.labels))
+
+    pub fn config(&self) -> &ModelConfig {
+        &self.config
     }
 
-    // Run a suite of test images from file path for validation (early stage testing)
-    #[allow(dead_code)]
-    pub fn run_test_suite(&self) {
-        println!("\n=== Running Test Suite ===\n");
-        
-        let test_cases = vec![
-            ("Cardinal_test.jpg", "Cardinal test"),
-            ("3_bird_test.jpg", "Multiple birds test"),
-            ("3_bird_gf.jpg", "Goldfinch within 3-bird test"),
-            ("gf_closeup.jpg", "Close-crop goldfinch"),
-            ("empty_feeder.jpg", "Empty feeder test"),
-        ];
-        
-        for (image_path, description) in test_cases {
-            println!("--- {} ---", description);
-            
-            match self.classify(image_path) {
-                Ok(result) => result.print_detailed(true),
-                Err(e) => println!("Error classifying {}: {}\n", image_path, e),
+    // Turn a BGR image (any size, e.g. a region cropped from an OpenCV frame) into the
+    // model's [1, 3, H, W] normalized RGB tensor. Resize and colour conversion are done
+    // by OpenCV, which is SIMD-optimized and avoids any per-pixel FFI calls.
+    fn preprocess(&self, bgr: &Mat) -> Result<Tensor, Box<dyn Error>> {
+        let s = self.config.input_size;
+
+        let mut resized = Mat::default();
+        imgproc::resize(bgr, &mut resized, Size::new(s, s), 0.0, 0.0, imgproc::INTER_LINEAR)?;
+
+        let mut rgb = Mat::default();
+        imgproc::cvt_color_def(&resized, &mut rgb, imgproc::COLOR_BGR2RGB)?;
+
+        // rgb is freshly allocated, so its data is continuous: HWC, u8
+        let pixels = rgb.data_bytes()?;
+        let plane = (s * s) as usize;
+        let mut chw = vec![0f32; 3 * plane];
+        for (i, px) in pixels.chunks_exact(3).enumerate() {
+            for c in 0..3 {
+                chw[c * plane + i] = (px[c] as f32 / 255.0 - self.config.mean[c]) / self.config.std[c];
             }
-            
-            println!();
         }
+
+        Ok(Tensor::from_shape(&[1, 3, s as usize, s as usize], &chw)?)
+    }
+
+    // Run the model on a preprocessed tensor; returns class probabilities
+    fn run_inference(&self, input: Tensor) -> Result<Vec<f32>, Box<dyn Error>> {
+        let result = self.model.run(tvec!(input.into()))?;
+        let mut logits: Vec<f32> = result[0].to_plain_array_view::<f32>()?.iter().copied().collect();
+
+        if let Some(allowed) = &self.config.allowed {
+            for (logit, &ok) in logits.iter_mut().zip(allowed) {
+                if !ok {
+                    *logit = f32::NEG_INFINITY;
+                }
+            }
+        }
+
+        // The model outputs raw logits, so softmax is always needed
+        Ok(softmax(&logits))
+    }
+
+    // Classify a BGR image, e.g. a region cropped from a video frame
+    pub fn classify(&self, bgr: &Mat) -> Result<ClassificationResult, Box<dyn Error>> {
+        let input = self.preprocess(bgr)?;
+        let probabilities = self.run_inference(input)?;
+        Ok(ClassificationResult::new(&probabilities, &self.config.labels))
     }
 }
 
 // CLASSIFICATION RESULT
 
 pub struct ClassificationResult {
-    pub top_class: (usize, String),
+    pub class_index: usize,
+    pub species: String,
     pub confidence: f32,
+    // (class index, species, probability), highest first
     pub top_5: Vec<(usize, String, f32)>,
-    pub all_probabilities: Vec<f32>,
 }
 
 impl ClassificationResult {
-    pub fn new(probabilities: Vec<f32>, labels: &HashMap<String, String>) -> Self {
-        let num_classes = probabilities.len();
-        let mut indexed_probs: Vec<(usize, f32)> = (0..num_classes)
-            .map(|i| (i, probabilities[i]))
-            .collect();
-        
-        indexed_probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-        
-        let top_idx = indexed_probs[0].0;
-        let top_prob = indexed_probs[0].1;
-        
-        let top_class_name = labels.get(&top_idx.to_string())
-            .map(|s| s.clone())
-            .unwrap_or_else(|| "Unknown Species".to_string());
-        
-        let top_5: Vec<(usize, String, f32)> = indexed_probs
-            .iter()
-            .take(5)
-            .map(|(idx, prob)| {
-                let name = labels.get(&idx.to_string())
-                    .map(|s| s.clone())
-                    .unwrap_or_else(|| "Unknown".to_string());
-                (*idx, name, *prob)
-            })
-            .collect();
-        
+    pub fn new(probabilities: &[f32], labels: &[String]) -> Self {
+        let mut order: Vec<usize> = (0..probabilities.len()).collect();
+        order.sort_unstable_by(|&a, &b| probabilities[b].total_cmp(&probabilities[a]));
+
+        let name = |i: usize| labels.get(i).cloned().unwrap_or_else(|| "Unknown Species".to_string());
+
+        let top_5 = order.iter().take(5).map(|&i| (i, name(i), probabilities[i])).collect();
+        let best = order[0];
+
         Self {
-            top_class: (top_idx, top_class_name),
-            confidence: top_prob,
+            class_index: best,
+            species: name(best),
+            confidence: probabilities[best],
             top_5,
-            all_probabilities: probabilities,
         }
     }
-    
+
     pub fn print_summary(&self) {
-        println!("=== Classification Results ===\n");
-        println!("Predicted Bird: {}", self.top_class.1);
+        println!("Predicted Bird: {}", self.species);
         println!("Confidence: {:.2}%", self.confidence * 100.0);
-        println!("Class Index: {}", self.top_class.0);
-        
         println!("\nTop 5 Predictions:");
         for (rank, (idx, name, prob)) in self.top_5.iter().enumerate() {
             println!("  {}. {} (class {}) - {:.2}%", rank + 1, name, idx, prob * 100.0);
         }
     }
-    
-    pub fn print_detailed(&self, show_diagnostics: bool) {
-        self.print_summary();
-        
-        if show_diagnostics {
-            println!("\n=== Diagnostics ===");
-            let prob_sum: f32 = self.all_probabilities.iter().sum();
-            println!("Probability sum: {:.6} (should be ~1.0)", prob_sum);
-            
-            // Check specific class (NORTHERN CARDINAL at index 355)
-            if self.all_probabilities.len() > 355 {
-                println!("Class 355 (NORTHERN CARDINAL): {:.4}%", 
-                         self.all_probabilities[355] * 100.0);
-            }
-        }
-        
-        println!("\n{}", "=".repeat(60));
-        if self.confidence > 0.9 {
-            println!("High confidence prediction!");
-        } else if self.confidence > 0.5 {
-            println!("Moderate confidence prediction");
-        } else {
-            println!("Low confidence - results may be unreliable");
-        }
-        println!("{}", "=".repeat(60));
-    }
 }
 
 // UTILITY FUNCTIONS
-// softmax function to apply to model output for interpretable, scaled probabilities
-fn softmax(logits: &[f32]) -> Vec<f32> {
-    let max_logit = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-    
-    let exp_logits: Vec<f32> = logits.iter()
-        .map(|&x| (x - max_logit).exp())
-        .collect();
-    
-    let sum_exp: f32 = exp_logits.iter().sum();
-    
-    exp_logits.iter().map(|&x| x / sum_exp).collect()
+// softmax: turns raw logits into probabilities that sum to 1.
+// Logits of -inf (masked-out classes) get probability 0.
+pub fn softmax(logits: &[f32]) -> Vec<f32> {
+    let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = logits.iter().map(|&x| (x - max_logit).exp()).collect();
+    let sum: f32 = exps.iter().sum();
+    exps.iter().map(|&x| x / sum).collect()
 }
 
-// early debug code that was useful when initially getting model to run in Rust
-#[allow(dead_code)]
-pub fn print_diagnostics(input: &Array4<f32>, probabilities: &[f32]) {
-    println!("=== Preprocessing Diagnostics ===");
-    println!("Input shape: {:?}", input.shape());
-    print!("   [");
-    for i in 0..5 {
-        print!("{:.4}", input[[0, 0, 0, i]]);
-        if i < 4 { print!(", "); }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn softmax_sums_to_one_and_preserves_order() {
+        let p = softmax(&[1.0, 3.0, 2.0]);
+        assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        assert!(p[1] > p[2] && p[2] > p[0]);
     }
-    println!("]");
-    
-    let mut min_val = f32::INFINITY;
-    let mut max_val = f32::NEG_INFINITY;
-    for val in input.iter() {
-        min_val = min_val.min(*val);
-        max_val = max_val.max(*val);
+
+    #[test]
+    fn softmax_is_stable_for_large_logits() {
+        let p = softmax(&[1000.0, 1000.0]);
+        assert!((p[0] - 0.5).abs() < 1e-6);
     }
-    println!("Value range: min={:.4}, max={:.4}", min_val, max_val);
-    
-    println!("\n=== Inference Diagnostics ===");
-    println!("Output probabilities (first 5):");
-    print!("   [");
-    for i in 0..5.min(probabilities.len()) {
-        print!("{:.6}", probabilities[i]);
-        if i < 4 { print!(", "); }
+
+    #[test]
+    fn softmax_masked_classes_get_zero() {
+        let p = softmax(&[2.0, f32::NEG_INFINITY, 1.0]);
+        assert_eq!(p[1], 0.0);
+        assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-6);
     }
-    println!("]");
+
+    #[test]
+    fn result_picks_highest_probability() {
+        let labels: Vec<String> = ["A", "B", "C"].iter().map(|s| s.to_string()).collect();
+        let r = ClassificationResult::new(&[0.2, 0.7, 0.1], &labels);
+        assert_eq!(r.class_index, 1);
+        assert_eq!(r.species, "B");
+        assert_eq!(r.top_5.iter().map(|t| t.0).collect::<Vec<_>>(), vec![1, 0, 2]);
+    }
 }

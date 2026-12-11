@@ -27,34 +27,34 @@ Key model specifications:
 ### Core Modules
 
 #### `main.rs`
-Entry point with configuration for switching between video file and livestream modes. Defines regions of interest and pipeline parameters.
+Entry point: parses command-line flags (source, regions, thresholds, species filter) and sets up the classifier and pipeline. Also handles single-image mode.
 
 #### `classifier.rs`
 Handles the ML model and inference pipeline:
 - Model configuration loading from JSON files
-- Image preprocessing (resize, normalize, channel ordering)
+- Optional species filter (masks out species that can't appear at your feeder)
+- Image preprocessing in OpenCV (resize, BGR→RGB, normalize, CHW layout)
 - ONNX model inference via tract
-- Softmax application and result formatting
-- Support for both file-based and in-memory (BGR bytes) classification
+- Softmax and top-5 result formatting
 
 #### `video.rs`
 Display and drawing utilities:
-- Region definition with center-offset positioning
+- Region definition with center-offset positioning, clamped to the frame
 - OpenCV window management
 - Bounding box and label rendering
-- Frame region extraction for classification
+- Cropping regions out of frames for classification
 
 #### `source.rs`
 Frame source abstraction with the `FrameSource` trait:
 - `FileSource`: Local video file processing
-- `StreamSource`: YouTube livestream integration via yt-dlp
+- `StreamSource`: YouTube livestream integration via yt-dlp, with automatic reconnect
 
 #### `pipeline.rs`
 Main orchestration logic:
 - Pipeline configuration (thresholds, intervals, regions)
 - Staggered multi-region classification scheduling
-- Frame processing loop with overlay rendering
-- State management for classification results
+- Frame processing loop with overlay rendering and real-time frame pacing
+- FPS / classification-time overlay
 
 #### `lib.rs`
 Module declarations for the library structure.
@@ -69,12 +69,11 @@ Module declarations for the library structure.
 
 ```toml
 [dependencies]
-tract-onnx = "0.21"    # ONNX model inference
-image = "0.25"         # Image processing
-ndarray = "0.16"       # N-dimensional arrays
-serde = "1.0"          # Serialization
+tract-onnx = "0.23"    # ONNX model inference
+opencv = "0.102"       # Video capture, image preprocessing and display
+serde = "1.0"          # Config file parsing
 serde_json = "1.0"     # JSON parsing
-opencv = "0.92"        # Video capture and display
+clap = "4"             # Command-line arguments
 ```
 
 External requirement: `yt-dlp` (for YouTube livestream support)
@@ -128,7 +127,8 @@ YouTube changes often. If stream extraction stops working, update with `yt-dlp -
 
 ### 5. Build and run
 ```bash
-cargo run --release
+cargo run --release -- --video bird_feeder_clip.mp4    # sample clip, no yt-dlp needed
+cargo run --release                                    # default livestream
 ```
 Use `--release`: model inference in a debug build is much slower. The first build takes several minutes. The OpenCV window opens on your desktop (on WSL2 this uses WSLg, which Windows 11 includes). Press `q` in the window (or close it) to quit.
 
@@ -140,39 +140,58 @@ Use `--release`: model inference in a debug build is much slower. The first buil
 | Error | Cause / fix |
 |---|---|
 | `couldn't find any valid shared libraries matching: ['libclang.so' ...]` | libclang isn't installed. Install `clang libclang-dev` (or set `LIBCLANG_PATH`). |
-| `Failed to connect to livestream: yt-dlp failed: ... Precondition check failed` | yt-dlp is outdated. Check `which yt-dlp`, remove the apt version (`sudo apt remove yt-dlp`), and install the latest release. |
+| `Error: yt-dlp failed: ... Precondition check failed` | yt-dlp is outdated. Check `which yt-dlp`, remove the apt version (`sudo apt remove yt-dlp`), and install the latest release. |
 | `Requested format is not available` | No JavaScript runtime was found (install deno), or the stream is offline. Check with `yt-dlp -F <url>`. |
-| `Failed to load configuration files` / model load error | Run from the repo root, and make sure LFS files were pulled (`git lfs pull`). |
+| `failed to load model config files` / model load error | Run from the repo root, and make sure LFS files were pulled (`git lfs pull`). |
 
 ## Usage
 
-### Video File Mode
-```rust
-const USE_LIVESTREAM: bool = false;
-const VIDEO_FILE: &str = "bird_feeder_clip.mp4";
+Everything is configured with command-line flags, so you don't need to recompile to switch sources. Pass flags after `--` when using `cargo run`. Run `cargo run --release -- --help` for the full list.
+
+### Video file
+```bash
+cargo run --release -- --video bird_feeder_clip.mp4
 ```
 
-### Livestream Mode
-```rust
-const USE_LIVESTREAM: bool = true;
-const YOUTUBE_URL: &str = "https://www.youtube.com/watch?v=...";
+### Livestream
+```bash
+cargo run --release                                          # default feeder livestream
+cargo run --release -- --stream "https://www.youtube.com/watch?v=..."
+```
+If the stream stalls, the program reconnects automatically (up to 3 attempts). This also covers YouTube stream URLs expiring after a few hours.
+
+### Single image
+```bash
+cargo run --release -- --image some_bird.jpg    # prints the top 5 predictions
 ```
 
-### Region Configuration
-Regions are defined as offsets from frame center:
-```rust
-// Single centered region
-.with_centered_region(500)
-
-// Offset region (positive = right/down, negative = left/up)
-.with_offset_region(150, 75, 500)
-
-// Multiple regions for different feeder positions
-.with_regions(vec![
-    Region::new(775, -100, 300),   // Top right
-    Region::new(-475, 250, 350),   // Left side
-])
+### Regions
+Regions are squares given as `X,Y,SIZE`, where X and Y are pixel offsets of the region's center from the frame's center (positive = right/down, negative = left/up). Repeat `--region` for multiple regions. Regions that hang off the edge of the frame are shifted back inside it.
+```bash
+cargo run --release -- --region 775,-100,300 --region -475,250,350
 ```
+Without `--region`, each source uses the regions tuned for it: one 500 px region for the sample clip, and two regions on the feeders for the default livestream.
+
+### Other options
+| Flag | Default | Meaning |
+|---|---|---|
+| `--confidence 0.9` | 0.90 | Minimum confidence to show a species name |
+| `--interval N` | 30 (video), 90 (stream) | Each region is classified once every N frames, staggered across regions |
+| `--species FILE` | none | Only allow the species listed in FILE (see below) |
+| `--no-stats` | off | Hide the FPS / classification-time overlay |
+| `--model-dir DIR` | `.` | Where `model.onnx` and the JSON configs live |
+
+### Species filter
+The model knows 525 species worldwide, and most of them can't appear at a given feeder. `--species` restricts predictions to a list of species, one per line, spelled as in `config.json` (case-insensitive). Every other species is masked out before softmax. [feeder_species.example.txt](feeder_species.example.txt) is a starting list for eastern North America:
+```bash
+cargo run --release -- --species feeder_species.example.txt
+```
+
+### Tests
+```bash
+cargo test --release
+```
+The unit tests cover softmax, region placement/clamping and the classification schedule. An integration test also runs the real model on a frame of `bird_feeder_clip.mp4`; it is skipped if the LFS files aren't present.
 
 ## Exploration & Development
 
@@ -182,11 +201,12 @@ Initial model exploration and testing was done via python before implementing th
 
 - **Performance optimization**: Classification runs every N frames (configurable) rather than every frame
 - **Staggered classification**: Multiple regions are classified on different frames to distribute computational load
-- **Zero-copy region extraction**: BGR bytes extracted directly from OpenCV Mat for classification
+- **In-memory preprocessing**: regions are cropped from the OpenCV frame with a single copy, then resized and colour-converted by OpenCV's SIMD-optimized routines, with no disk I/O
+- **Real-time pacing**: the wait between frames subtracts the time already spent reading and classifying, so playback runs at the source's frame rate
 - **Graceful degradation**: Low-confidence results display "No Bird Identified" rather than potentially incorrect species
 
 ## Possible Future Enhancements
 
-- Adjust model to only classify expected feeder birds and when no bird is present
+- Detect when no bird is present (the model has no "no bird" class; the species filter covers the "expected feeder birds" part)
 - Use Rust Threads to do parallel computations and replace the need for frame staggering
 - Move regions around in defined loops/paths to better capture birds unpredicable movements rather then wait for them to move into the classify region
